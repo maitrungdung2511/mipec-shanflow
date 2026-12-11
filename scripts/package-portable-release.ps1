@@ -43,11 +43,19 @@ try {
   # Tao thu muc user-data rong cho che do Portable
   New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "user-data") | Out-Null
 
-  # Kem script khoi chay & README
+  # Kem script khoi chay & README & assets (icon/logo)
   $StageScripts = Join-Path $StageDir "scripts"
   New-Item -ItemType Directory -Force -Path $StageScripts | Out-Null
   Copy-Item -Force (Join-Path $Root "scripts\launch-mipec-shanflow.cmd") $StageScripts
   Copy-Item -Force (Join-Path $Root "scripts\switch-shortcuts-to-E.cmd") $StageScripts
+  if (Test-Path (Join-Path $Root "Mipec ShanFlow.cmd")) {
+    Copy-Item -Force (Join-Path $Root "Mipec ShanFlow.cmd") $StageDir
+  }
+  if (Test-Path (Join-Path $Root "assets")) {
+    $StageAssets = Join-Path $StageDir "assets"
+    New-Item -ItemType Directory -Force -Path $StageAssets | Out-Null
+    Copy-Item -Force (Join-Path $Root "assets\*") $StageAssets -ErrorAction SilentlyContinue
+  }
   if (Test-Path (Join-Path $Root "README.md")) {
     Copy-Item -Force (Join-Path $Root "README.md") $StageDir
   }

@@ -22,11 +22,14 @@ param(
 $ErrorActionPreference = "Stop"
 
 function New-AppShortcut {
-  param([string]$ShortcutPath, [string]$TargetExe, [string]$WorkDir)
+  param([string]$ShortcutPath, [string]$TargetExe, [string]$WorkDir, [string]$IconPath = "")
   $wsh = New-Object -ComObject WScript.Shell
   $sc = $wsh.CreateShortcut($ShortcutPath)
   $sc.TargetPath = $TargetExe
   $sc.WorkingDirectory = $WorkDir
+  if ($IconPath -and (Test-Path $IconPath)) {
+    $sc.IconLocation = "$IconPath,0"
+  }
   $sc.Save()
 }
 
@@ -87,10 +90,11 @@ try {
   if (-not $NoShortcut) {
     Write-Output "[4/4] Dang tao shortcut Desktop & Start Menu..."
     $WorkDir = Join-Path $InstallDir "runtime"
+    $IconPath = Join-Path $InstallDir "assets\mipec-shanflow-icon.ico"
     $DesktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Mipec ShanFlow.lnk"
     $StartMenuLnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Mipec ShanFlow.lnk"
-    New-AppShortcut -ShortcutPath $DesktopLnk -TargetExe $TargetExe -WorkDir $WorkDir
-    New-AppShortcut -ShortcutPath $StartMenuLnk -TargetExe $TargetExe -WorkDir $WorkDir
+    New-AppShortcut -ShortcutPath $DesktopLnk -TargetExe $TargetExe -WorkDir $WorkDir -IconPath $IconPath
+    New-AppShortcut -ShortcutPath $StartMenuLnk -TargetExe $TargetExe -WorkDir $WorkDir -IconPath $IconPath
   }
 
   Write-Output "Hoan tat cai dat Mipec ShanFlow Portable tai: $InstallDir"

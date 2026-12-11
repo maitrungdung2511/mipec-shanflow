@@ -119,9 +119,39 @@ function localizeUiText(val) {
   return out;
 }
 
+let __cachedAppIcon = null;
+let __cachedAppIconResolved = false;
+function __getAppIcon() {
+  if (__cachedAppIconResolved) return __cachedAppIcon;
+  __cachedAppIconResolved = true;
+  try {
+    if (!rawElectron || !rawElectron.nativeImage) return null;
+    const candidates = [
+      path.join(__dirname, "..", "renderer", "icon.png"),
+      path.join(__dirname, "..", "renderer", "icon.jpg"),
+      path.join(path.dirname(process.execPath), "..", "assets", "mipec-shanflow-icon.png"),
+      path.join(path.dirname(process.execPath), "assets", "mipec-shanflow-icon.png")
+    ];
+    for (const p of candidates) {
+      if (fs.existsSync(p)) {
+        const img = rawElectron.nativeImage.createFromPath(p);
+        if (img && !img.isEmpty()) {
+          __cachedAppIcon = img;
+          return __cachedAppIcon;
+        }
+      }
+    }
+  } catch {}
+  return null;
+}
+
 if (rawElectron && rawElectron.app && typeof rawElectron.app.on === "function") {
   rawElectron.app.on("browser-window-created", (_event, win) => {
     try {
+      const iconImg = __getAppIcon();
+      if (iconImg && typeof win.setIcon === "function") {
+        win.setIcon(iconImg);
+      }
       const cur = win.getTitle();
       if (cur) {
         const next = localizeUiText(cur);
@@ -328,11 +358,56 @@ const patchedNet = rawElectron.net
     })
   : rawElectron.net;
 
+function __findMainChromeExe() {
+  const candidates = [
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    path.join(process.env.LOCALAPPDATA || "", "Google", "Chrome", "Application", "chrome.exe")
+  ];
+  for (const p of candidates) {
+    try {
+      if (p && fs.existsSync(p)) return p;
+    } catch {}
+  }
+  return null;
+}
+
+const __MAIN_CHROME_EXE = __findMainChromeExe();
+if (__MAIN_CHROME_EXE && !process.env.BROWSER) {
+  process.env.BROWSER = __MAIN_CHROME_EXE;
+}
+
+function __isAiAuthUrl(u) {
+  return /^https?:\/\/[^/]*(accounts\.google\.com|auth\.openai\.com|chatgpt\.com|claude\.ai|console\.anthropic\.com|platform\.claude\.com|github\.com\/login)/i.test(String(u || ""));
+}
+
+const origSpawn = childProcess.spawn;
+
+function __openInMainChrome(url) {
+  if (!__MAIN_CHROME_EXE || !/^https?:\/\//i.test(String(url || ""))) return false;
+  try {
+    const child = origSpawn(__MAIN_CHROME_EXE, [String(url)], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: false
+    });
+    if (child && typeof child.unref === "function") child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const patchedShell = rawElectron.shell
   ? new Proxy(rawElectron.shell, {
       get(target, prop, receiver) {
         if (prop === "openExternal" && typeof target.openExternal === "function") {
-          return async (url, opts) => (isBlockedTarget(url) ? undefined : target.openExternal(url, opts));
+          return async (url, opts) => {
+            if (isBlockedTarget(url)) return undefined;
+            const s = String(url || "");
+            if (/^https?:\/\//i.test(s) && __openInMainChrome(s)) return undefined;
+            return target.openExternal(url, opts);
+          };
         }
         const val = Reflect.get(target, prop, receiver);
         return typeof val === "function" ? val.bind(target) : val;
@@ -345,6 +420,7 @@ const patchedShell = rawElectron.shell
 const __multiAccStorePath = path.join(__portableUserDataDir, "ai-accounts.json");
 const __appJsonPath = path.join(__portableUserDataDir, "app.json");
 const __autoSwitchLastAt = { claude: 0, codex: 0, antigravity: 0 };
+const __lastKnownEngineEmail = { claude: "", codex: "", antigravity: "" };
 const __AGY_CRED_TARGET = "gemini:antigravity";
 
 const __WIN_CRED_CS = `
@@ -527,6 +603,131 @@ function __getPathsForEngine(engine) {
   throw new Error("Unsupported engine: " + engine);
 }
 
+function __extractEmailFromText(text) {
+  if (!text) return "";
+  const str = String(text);
+  const matches = str.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
+  for (const m of matches) {
+    const low = m.toLowerCase();
+    if (low.endsWith(".gserviceaccount.com") || low.includes("noreply") || low.includes("example.com")) continue;
+    return m;
+  }
+  return "";
+}
+
+function __extractEmailFromWinCredB64(b64) {
+  if (!b64) return "";
+  try {
+    const raw = Buffer.from(String(b64), "base64").toString("utf8");
+    const jwtMatches = raw.match(/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g) || [];
+    for (const tok of jwtMatches) {
+      const p = __decodeJwtPayload(tok);
+      if (p && (p.email || p.preferred_username)) return String(p.email || p.preferred_username);
+    }
+    return __extractEmailFromText(raw);
+  } catch {
+    return "";
+  }
+}
+
+function __extractLatestAgyEmailFromCliLog() {
+  try {
+    const cliLog = path.join(os.homedir(), ".gemini", "antigravity-cli", "cli.log");
+    if (!origExistsSync(cliLog)) return "";
+    const st = fs.statSync(cliLog);
+    const readLen = Math.min(st.size, 131072);
+    const fd = fs.openSync(cliLog, "r");
+    const buf = Buffer.alloc(readLen);
+    fs.readSync(fd, buf, 0, readLen, Math.max(0, st.size - readLen));
+    fs.closeSync(fd);
+    const text = buf.toString("utf8");
+    let found = "";
+    const re = /(?:applyAuthResult:\s*email=|authenticated successfully as\s+)([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      found = m[1];
+    }
+    return found;
+  } catch {
+    return "";
+  }
+}
+
+function __normalizeQuotaFromLimits(limits) {
+  if (!limits || typeof limits !== "object") return null;
+  const rawWins = Array.isArray(limits.windows) ? limits.windows : [];
+  const windows = [];
+  for (let i = 0; i < rawWins.length; i++) {
+    const w = rawWins[i];
+    if (!w || typeof w.utilization !== "number") continue;
+    const usedPct = Math.max(0, Math.min(100, Math.round(w.utilization)));
+    const remainingPct = Math.max(0, 100 - usedPct);
+    const lbl = w.label || w.name || w.window || (w.windowMinutes ? (w.windowMinutes >= 1440 ? Math.round(w.windowMinutes / 1440) + "d" : Math.round(w.windowMinutes / 60) + "h") : ("W" + (i + 1)));
+    windows.push({ label: String(lbl), usedPct, remainingPct, resetsAt: w.resetsAt || null });
+  }
+  if (windows.length === 0 && !limits.reached) return null;
+  const remainingPct = limits.reached ? 0 : Math.min(...windows.map((w) => w.remainingPct));
+  return { remainingPct, windows, reached: Boolean(limits.reached || remainingPct <= 0), updatedAt: Date.now() };
+}
+
+function __normalizeQuotaFromPlanUsage(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  const windows = [];
+  if (usage.fiveHour && typeof usage.fiveHour.utilization === "number") {
+    const usedPct = Math.max(0, Math.min(100, Math.round(usage.fiveHour.utilization)));
+    windows.push({ label: "5h", usedPct, remainingPct: 100 - usedPct, resetsAt: usage.fiveHour.resetsAt || null });
+  }
+  if (usage.sevenDay && typeof usage.sevenDay.utilization === "number") {
+    const usedPct = Math.max(0, Math.min(100, Math.round(usage.sevenDay.utilization)));
+    windows.push({ label: "7d", usedPct, remainingPct: 100 - usedPct, resetsAt: usage.sevenDay.resetsAt || null });
+  }
+  if (windows.length === 0) return null;
+  const remainingPct = Math.min(...windows.map((w) => w.remainingPct));
+  return { remainingPct, windows, reached: remainingPct <= 0, updatedAt: Date.now() };
+}
+
+function __seedQuotaFromAppJson(engine) {
+  try {
+    const appData = __readJsonSafe(__appJsonPath);
+    if (!appData) return null;
+    if (engine === "claude" && appData.lastPlanUsage && appData.lastPlanUsage.usage) {
+      return __normalizeQuotaFromPlanUsage(appData.lastPlanUsage.usage);
+    }
+    if (engine === "codex" && appData.engineLimitHistory && Array.isArray(appData.engineLimitHistory.codex) && appData.engineLimitHistory.codex.length > 0) {
+      const last = appData.engineLimitHistory.codex[appData.engineLimitHistory.codex.length - 1];
+      if (last && typeof last.utilization === "number") {
+        const usedPct = Math.max(0, Math.min(100, Math.round(last.utilization)));
+        return {
+          remainingPct: 100 - usedPct,
+          windows: [{ label: "7d", usedPct, remainingPct: 100 - usedPct, resetsAt: last.resetsAt || null }],
+          reached: usedPct >= 100,
+          updatedAt: last.at || Date.now()
+        };
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function __updateActiveAccountQuota(engine, quotaObj) {
+  if (!engine || !quotaObj) return;
+  try {
+    const cap = __captureActiveEngine(engine);
+    if (!cap) return;
+    const store = __loadAccountStore();
+    const acc = store.accounts.find((a) =>
+      a.engine === engine && (a.fingerprint === cap.fingerprint || (cap.email && a.email && a.email === cap.email))
+    );
+    if (!acc) return;
+    acc.quota = quotaObj;
+    if (cap.email && !acc.email) acc.email = cap.email;
+    if (cap.email && /^(claude|codex|antigravity)\s*#\d+$/i.test(String(acc.label || ""))) {
+      acc.label = cap.email;
+    }
+    __saveAccountStore(store);
+  } catch {}
+}
+
 function __captureActiveEngine(engine) {
   const paths = __getPathsForEngine(engine);
   if (engine === "claude") {
@@ -594,6 +795,16 @@ function __captureActiveEngine(engine) {
         meta = idObj.fp ? "fp:" + String(idObj.fp).slice(0, 8) : "";
       }
     } catch {}
+    if (!email && winCred && winCred.b64) {
+      email = __extractEmailFromWinCredB64(winCred.b64);
+    }
+    if (!email) {
+      email = __extractLatestAgyEmailFromCliLog();
+    }
+    if (!email && __lastKnownEngineEmail.antigravity) {
+      email = __lastKnownEngineEmail.antigravity;
+    }
+    if (email) __lastKnownEngineEmail.antigravity = email;
     const fingerprint = crypto.createHash("sha256")
       .update(String(identityRaw || "") + "|" + String(credmanB64 || "") + "|" + String(winCred ? winCred.b64 : ""))
       .digest("hex").slice(0, 16);
@@ -665,21 +876,30 @@ function __clearActiveEngine(engine) {
   }
 }
 
-function __saveCurrentInternal(engine, customLabel) {
+function __saveCurrentInternal(engine, customLabel, fallbackEmail) {
   const cap = __captureActiveEngine(engine);
   if (!cap) return { ok: false, error: "Không tìm thấy phiên đăng nhập đang hoạt động cho " + engine };
+  if (!cap.email && fallbackEmail && String(fallbackEmail).includes("@")) {
+    cap.email = String(fallbackEmail).trim();
+  }
   const store = __loadAccountStore();
   let existing = store.accounts.find((a) =>
     a.engine === engine && ((cap.email && a.email === cap.email) || a.fingerprint === cap.fingerprint)
   );
   const now = new Date().toISOString();
+  const seededQuota = __seedQuotaFromAppJson(engine);
   if (existing) {
     existing.email = cap.email || existing.email;
     existing.meta = cap.meta || existing.meta;
     existing.fingerprint = cap.fingerprint;
     existing.payload = cap.payload;
     existing.updatedAt = now;
-    if (customLabel && String(customLabel).trim()) existing.label = String(customLabel).trim();
+    if (!existing.quota && seededQuota) existing.quota = seededQuota;
+    if (customLabel && String(customLabel).trim()) {
+      existing.label = String(customLabel).trim();
+    } else if (existing.email && /^(claude|codex|antigravity)\s*#\d+$/i.test(String(existing.label || ""))) {
+      existing.label = existing.email;
+    }
   } else {
     const countSame = store.accounts.filter((a) => a.engine === engine).length + 1;
     const label = (customLabel && String(customLabel).trim()) || cap.email || (engine + " #" + countSame);
@@ -693,21 +913,51 @@ function __saveCurrentInternal(engine, customLabel) {
       savedAt: now,
       updatedAt: now,
       lastQuotaHitAt: 0,
+      quota: seededQuota,
       payload: cap.payload
     };
     store.accounts.push(existing);
   }
   __saveAccountStore(store);
-  return { ok: true, account: { id: existing.id, engine: existing.engine, label: existing.label, email: existing.email, meta: existing.meta, fingerprint: existing.fingerprint, savedAt: existing.savedAt, updatedAt: existing.updatedAt } };
+  return { ok: true, account: { id: existing.id, engine: existing.engine, label: existing.label, email: existing.email, meta: existing.meta, fingerprint: existing.fingerprint, quota: existing.quota || null, savedAt: existing.savedAt, updatedAt: existing.updatedAt } };
 }
 
 function __listMultiAccounts() {
   const store = __loadAccountStore();
   const active = {};
+  let dirty = false;
   for (const eng of ["claude", "codex", "antigravity"]) {
     const cap = __captureActiveEngine(eng);
-    active[eng] = cap ? { email: cap.email, meta: cap.meta, fingerprint: cap.fingerprint } : null;
+    active[eng] = cap ? { email: cap.email, meta: cap.meta, fingerprint: cap.fingerprint, quota: __seedQuotaFromAppJson(eng) } : null;
   }
+  for (const a of store.accounts) {
+    if (!a.email && a.engine === "antigravity" && a.payload && a.payload.winCred && a.payload.winCred.b64) {
+      const recovered = __extractEmailFromWinCredB64(a.payload.winCred.b64);
+      if (recovered) {
+        a.email = recovered;
+        if (/^antigravity\s*#\d+$/i.test(String(a.label || ""))) a.label = recovered;
+        dirty = true;
+      }
+    }
+    const act = active[a.engine];
+    const isAct = Boolean(act && (act.fingerprint === a.fingerprint || (act.email && a.email && act.email === a.email)));
+    if (isAct) {
+      if (act.email && !a.email) {
+        a.email = act.email;
+        dirty = true;
+      }
+      if (a.email && /^(claude|codex|antigravity)\s*#\d+$/i.test(String(a.label || ""))) {
+        a.label = a.email;
+        dirty = true;
+      }
+      if (!a.quota && act.quota) {
+        a.quota = act.quota;
+        dirty = true;
+      }
+      if (a.quota) act.quota = a.quota;
+    }
+  }
+  if (dirty) __saveAccountStore(store);
   const accounts = store.accounts.map((a) => {
     const act = active[a.engine];
     const isActive = Boolean(act && (act.fingerprint === a.fingerprint || (act.email && a.email && act.email === a.email)));
@@ -717,6 +967,7 @@ function __listMultiAccounts() {
       label: a.label,
       email: a.email,
       meta: a.meta,
+      quota: a.quota || (isActive && act ? act.quota : null) || null,
       savedAt: a.savedAt,
       updatedAt: a.updatedAt,
       lastQuotaHitAt: a.lastQuotaHitAt || 0,
@@ -796,6 +1047,28 @@ if (rawElectron && rawElectron.app && typeof rawElectron.app.on === "function") 
   rawElectron.app.on("browser-window-created", (_event, win) => {
     try {
       const wc = win.webContents;
+      if (wc && typeof wc.setWindowOpenHandler === "function" && !wc.__mainChromeOpenHooked) {
+        wc.__mainChromeOpenHooked = true;
+        const origSetWindowOpenHandler = wc.setWindowOpenHandler.bind(wc);
+        const makeGuardedHandler = (innerHandler) => (details) => {
+          try {
+            const targetUrl = details && details.url ? String(details.url) : "";
+            if (isBlockedTarget(targetUrl)) return { action: "deny" };
+            const openerUrl = typeof wc.getURL === "function" ? String(wc.getURL() || "") : "";
+            const isAppUi = !openerUrl || /^(demo|file):/i.test(openerUrl);
+            if (/^https?:\/\//i.test(targetUrl) && (isAppUi || __isAiAuthUrl(targetUrl))) {
+              if (__openInMainChrome(targetUrl)) return { action: "deny" };
+              if (rawElectron.shell && typeof rawElectron.shell.openExternal === "function") {
+                rawElectron.shell.openExternal(targetUrl).catch(() => {});
+                return { action: "deny" };
+              }
+            }
+          } catch {}
+          return typeof innerHandler === "function" ? innerHandler(details) : { action: "allow" };
+        };
+        origSetWindowOpenHandler(makeGuardedHandler(null));
+        wc.setWindowOpenHandler = (handler) => origSetWindowOpenHandler(makeGuardedHandler(handler));
+      }
       if (wc && typeof wc.send === "function" && !wc.__multiAccHooked) {
         wc.__multiAccHooked = true;
         const origSend = wc.send.bind(wc);
@@ -803,20 +1076,43 @@ if (rawElectron && rawElectron.app && typeof rawElectron.app.on === "function") 
           if (channel === "api:event" && args[0] && typeof args[0] === "object") {
             const ev = args[0];
             try {
-              if (ev.type === "engine.limits" && ev.limits && ev.limits.engine) {
+              if (ev.type === "engine.auth" && ev.auth && ev.auth.engine) {
+                const em = ev.auth.email || (ev.auth.account && ev.auth.account.email) || "";
+                if (em && ["claude", "codex", "antigravity"].includes(ev.auth.engine)) {
+                  __lastKnownEngineEmail[ev.auth.engine] = String(em);
+                  try {
+                    const cap = __captureActiveEngine(ev.auth.engine);
+                    if (cap) {
+                      const store = __loadAccountStore();
+                      const acc = store.accounts.find((a) => a.engine === ev.auth.engine && a.fingerprint === cap.fingerprint);
+                      if (acc && !acc.email) {
+                        acc.email = String(em);
+                        if (/^(claude|codex|antigravity)\s*#\d+$/i.test(String(acc.label || ""))) acc.label = acc.email;
+                        __saveAccountStore(store);
+                      }
+                    }
+                  } catch {}
+                }
+              } else if (ev.type === "engine.limits" && ev.limits && ev.limits.engine) {
+                const q = __normalizeQuotaFromLimits(ev.limits);
+                if (q) __updateActiveAccountQuota(ev.limits.engine, q);
                 const reached = ev.limits.reached === true || (Array.isArray(ev.limits.windows) && ev.limits.windows.some((w) => w && Number(w.utilization) >= 100));
                 if (reached) __handleQuotaExhausted(ev.limits.engine, "engine.limits reached");
               } else if (ev.type === "plan.usage" && ev.usage) {
+                const q = __normalizeQuotaFromPlanUsage(ev.usage);
+                if (q) __updateActiveAccountQuota("claude", q);
                 const five = ev.usage.fiveHour && Number(ev.usage.fiveHour.utilization) >= 100;
                 const seven = ev.usage.sevenDay && Number(ev.usage.sevenDay.utilization) >= 100;
                 if (five || seven) __handleQuotaExhausted("claude", "plan.usage 100%");
               } else if (ev.type === "rate.limit" && ev.status === "rejected") {
+                __updateActiveAccountQuota("claude", { remainingPct: 0, windows: [], reached: true, updatedAt: Date.now() });
                 __handleQuotaExhausted("claude", "rate.limit rejected");
               } else if (ev.type === "turn.error") {
                 const msg = String(ev.message || "");
                 const isQuota = Boolean(ev.planLimit) || /quota|rate.?limit|usage.?limit|429|RESOURCE_EXHAUSTED|insufficient_quota|limit reached|you'?ve hit your limit|too many requests/i.test(msg);
                 if (isQuota) {
                   const eng = ev.engine || __resolveEngineFromSessionId(ev.sessionId) || "claude";
+                  __updateActiveAccountQuota(eng, { remainingPct: 0, windows: [], reached: true, updatedAt: Date.now() });
                   __handleQuotaExhausted(eng, msg.slice(0, 120));
                 }
               }
@@ -839,8 +1135,8 @@ const patchedIpcMain = rawElectron.ipcMain
                 if (method === "getAvailableUpdate") return null;
                 if (method === "multiAccountList") return __listMultiAccounts();
                 if (method === "multiAccountSaveCurrent") {
-                  const [engine, label] = Array.isArray(args) ? args : [];
-                  const res = __saveCurrentInternal(engine, label);
+                  const [engine, label, fallbackEmail] = Array.isArray(args) ? args : [];
+                  const res = __saveCurrentInternal(engine, label, fallbackEmail);
                   return { ...res, state: __listMultiAccounts() };
                 }
                 if (method === "multiAccountSwitch") {
@@ -922,9 +1218,24 @@ const patchedApp = rawElectron.app
     })
   : rawElectron.app;
 
+const OrigBrowserWindow = rawElectron.BrowserWindow;
+const patchedBrowserWindow = OrigBrowserWindow
+  ? new Proxy(OrigBrowserWindow, {
+      construct(target, argArray, newTarget) {
+        const args = [...argArray];
+        const iconImg = __getAppIcon();
+        if (iconImg) {
+          args[0] = args[0] && typeof args[0] === "object" ? { ...args[0], icon: iconImg } : { icon: iconImg };
+        }
+        return Reflect.construct(target, args, newTarget);
+      }
+    })
+  : OrigBrowserWindow;
+
 const electronProxy = new Proxy(rawElectron, {
   get(target, prop, receiver) {
     if (prop === "app") return patchedApp;
+    if (prop === "BrowserWindow") return patchedBrowserWindow;
     if (prop === "Menu") return patchedMenu;
     if (prop === "dialog") return patchedDialog;
     if (prop === "Notification") return patchedNotification;
@@ -956,6 +1267,22 @@ function fakeHardwareProbeStdout(cmd) {
     ? "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography\r\n    MachineGuid    REG_SZ    " + OFFLINE_MACHINE_UUID + "\r\n"
     : OFFLINE_MACHINE_UUID + "\r\n";
 }
+
+childProcess.spawn = function patchedSpawn(command, args, options) {
+  try {
+    const cmdStr = String(command || "").toLowerCase();
+    const argList = Array.isArray(args) ? args.map(String) : [];
+    const authUrl = argList.find((a) => __isAiAuthUrl(a));
+    if (authUrl && __MAIN_CHROME_EXE && (cmdStr.includes("chrome") || cmdStr.includes("msedge") || cmdStr.endsWith("cmd.exe") || cmdStr.endsWith("cmd"))) {
+      return origSpawn.call(this, __MAIN_CHROME_EXE, [authUrl], {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: false
+      });
+    }
+  } catch {}
+  return origSpawn.apply(this, arguments);
+};
 
 const origExecFile = childProcess.execFile;
 const origExecFilePromisified = origExecFile[util.promisify.custom] || util.promisify(origExecFile);

@@ -5823,16 +5823,95 @@ const HOME_TAB = {
   project: "project"
 };
 
+function __normalizeLiveQuota(eng, planUsage, storeLimits) {
+  try {
+    if (eng === "claude" && planUsage) {
+      const wins = [];
+      if (planUsage.fiveHour && typeof planUsage.fiveHour.utilization === "number") {
+        const u = Math.max(0, Math.min(100, Math.round(planUsage.fiveHour.utilization)));
+        wins.push({ label: "5h", usedPct: u, remainingPct: 100 - u, resetsAt: planUsage.fiveHour.resetsAt || null });
+      }
+      if (planUsage.sevenDay && typeof planUsage.sevenDay.utilization === "number") {
+        const u = Math.max(0, Math.min(100, Math.round(planUsage.sevenDay.utilization)));
+        wins.push({ label: "7d", usedPct: u, remainingPct: 100 - u, resetsAt: planUsage.sevenDay.resetsAt || null });
+      }
+      if (wins.length > 0) {
+        const minRem = Math.min(...wins.map((w) => w.remainingPct));
+        return { remainingPct: minRem, windows: wins, reached: minRem <= 0 };
+      }
+    }
+    let lim = storeLimits && storeLimits[eng];
+    if (!lim) {
+      try {
+        const saved = JSON.parse(localStorage.getItem("engineLimits") || "{}");
+        lim = saved && saved[eng];
+      } catch {}
+    }
+    if (lim && typeof lim === "object") {
+      const rawWins = Array.isArray(lim.windows) ? lim.windows : [];
+      const wins = [];
+      for (let i = 0; i < rawWins.length; i++) {
+        const w = rawWins[i];
+        if (!w || typeof w.utilization !== "number") continue;
+        const u = Math.max(0, Math.min(100, Math.round(w.utilization)));
+        const lbl = w.label || w.name || w.window || (w.windowMinutes ? (w.windowMinutes >= 1440 ? Math.round(w.windowMinutes / 1440) + "d" : Math.round(w.windowMinutes / 60) + "h") : ("W" + (i + 1)));
+        wins.push({ label: String(lbl), usedPct: u, remainingPct: 100 - u, resetsAt: w.resetsAt || null });
+      }
+      if (wins.length > 0 || lim.reached) {
+        const minRem = lim.reached ? 0 : Math.min(...wins.map((w) => w.remainingPct));
+        return { remainingPct: minRem, windows: wins, reached: Boolean(lim.reached || minRem <= 0) };
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function __formatQuotaBadge(q) {
+  if (!q || typeof q.remainingPct !== "number") {
+    return { text: "Quota: chưa có dữ liệu", color: "inherit", bg: "rgba(128,128,128,0.12)", opacity: 0.72 };
+  }
+  const rem = Math.max(0, Math.min(100, Math.round(q.remainingPct)));
+  const wins = Array.isArray(q.windows) ? q.windows : [];
+  let detail = "";
+  if (wins.length > 1) {
+    detail = wins.map((w) => `${w.label}: còn ${w.remainingPct}%`).join(" · ");
+  } else if (wins.length === 1) {
+    detail = `Còn ${rem}%`;
+    if (wins[0].resetsAt) {
+      try {
+        const d = new Date(wins[0].resetsAt);
+        if (!isNaN(d.getTime())) {
+          const hh = String(d.getHours()).padStart(2, "0");
+          const mm = String(d.getMinutes()).padStart(2, "0");
+          detail += ` · reset ${hh}:${mm}`;
+        }
+      } catch {}
+    }
+  } else {
+    detail = rem <= 0 ? "Hết quota (0%)" : `Còn ${rem}%`;
+  }
+  if (q.reached || rem <= 0) {
+    return { text: detail, color: "#ef4444", bg: "rgba(239,68,68,0.14)", opacity: 1 };
+  }
+  if (rem <= 30) {
+    return { text: detail, color: "#d97706", bg: "rgba(245,158,11,0.15)", opacity: 1 };
+  }
+  return { text: detail, color: "#16a34a", bg: "rgba(34,197,94,0.14)", opacity: 1 };
+}
+
 function MultiAccountSection({ engine = "all" }) {
   const [state, setState] = reactExports.useState({ autoSwitchOnQuota: true, active: {}, accounts: [] });
   const [busy, setBusy] = reactExports.useState(false);
   const [notice, setNotice] = reactExports.useState("");
   const [editingId, setEditingId] = reactExports.useState(null);
   const [editLabel, setEditLabel] = reactExports.useState("");
-  const [newLabel, setNewLabel] = reactExports.useState("");
   const openSignIn = useStore((s) => s.openSignIn);
   const loadEngineAuth = useStore((s) => s.loadEngineAuth);
   const checkClaudeSignIn = useStore((s) => s.checkClaudeSignIn);
+  const planUsage = useStore((s) => s.planUsage);
+  const storeEngineLimits = useStore((s) => s.engineLimits);
+  const claudeAccount = useStore((s) => s.account?.claude);
+  const engineAuth = useStore((s) => s.engineAuth);
 
   const refresh = reactExports.useCallback(async () => {
     try {
@@ -5871,6 +5950,13 @@ function MultiAccountSection({ engine = "all" }) {
   const enginesToShow = engine === "all" ? ["claude", "codex", "antigravity"] : [engine];
   const engineLabel = (e) => e === "claude" ? "Claude" : e === "codex" ? "Codex (OpenAI)" : "Antigravity (Google)";
 
+  const getFallbackEmail = (eng) => {
+    if (eng === "claude") return claudeAccount?.email || "";
+    if (eng === "codex") return engineAuth?.codex?.email || "";
+    if (eng === "antigravity") return engineAuth?.antigravity?.email || engineAuth?.antigravity?.account?.email || "";
+    return "";
+  };
+
   const handleToggleAutoSwitch = async (checked) => {
     try {
       const res = await window.api.multiAccountSetAutoSwitch(checked);
@@ -5888,11 +5974,11 @@ function MultiAccountSection({ engine = "all" }) {
     setBusy(true);
     setNotice("");
     try {
-      const res = await window.api.multiAccountSaveCurrent(eng, newLabel);
+      const fallbackEmail = getFallbackEmail(eng);
+      const res = await window.api.multiAccountSaveCurrent(eng, "", fallbackEmail);
       if (res && res.ok) {
         if (res.state) setState({ autoSwitchOnQuota: res.state.autoSwitchOnQuota !== false, active: res.state.active || {}, accounts: res.state.accounts || [] });
-        setNewLabel("");
-        setNotice("Đã lưu tài khoản " + engineLabel(eng) + ": " + (res.account?.label || res.account?.email || "OK"));
+        setNotice("Đã lưu tài khoản " + engineLabel(eng) + ": " + (res.account?.email || res.account?.label || "OK"));
       } else {
         setNotice(res?.error || "Không thể lưu tài khoản.");
       }
@@ -5916,7 +6002,7 @@ function MultiAccountSection({ engine = "all" }) {
         } else if (typeof loadEngineAuth === "function") {
           await Promise.resolve(loadEngineAuth("read", acc.engine)).catch(() => {});
         }
-        setNotice("Đã chuyển " + engineLabel(acc.engine) + " sang: " + (acc.label || acc.email) + ". Mở phiên mới hoặc khởi động lại app để tiến trình nền áp dụng ngay.");
+        setNotice("Đã chuyển " + engineLabel(acc.engine) + " sang: " + (acc.email || acc.label) + ". Mở phiên mới hoặc khởi động lại app để áp dụng ngay.");
       } else {
         setNotice(res?.error || "Không thể chuyển tài khoản.");
       }
@@ -5963,7 +6049,7 @@ function MultiAccountSection({ engine = "all" }) {
           openSignIn("settings", { engine: "antigravity" });
         }
       }
-      setNotice("Đã sao lưu tài khoản cũ và mở đăng nhập mới cho " + engineLabel(eng) + ". Sau khi đăng nhập xong, bấm 'Lưu tài khoản hiện tại'.");
+      setNotice("Đã lưu tài khoản cũ và mở đăng nhập mới cho " + engineLabel(eng) + ". Sau khi đăng nhập xong, bấm 'Lưu hiện tại'.");
     } catch (err) {
       setNotice("Lỗi: " + String(err?.message || err));
     } finally {
@@ -5993,77 +6079,91 @@ function MultiAccountSection({ engine = "all" }) {
     }
   };
 
+  const compactBtnStyle = { padding: "2px 8px", fontSize: 11, lineHeight: "18px", whiteSpace: "nowrap", flexShrink: 0 };
+
   return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
     className: "set-group",
-    style: { marginTop: 18, paddingTop: 14, borderTop: "1px solid var(--border, rgba(128,128,128,0.2))" },
+    style: { marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--border, rgba(128,128,128,0.2))", boxSizing: "border-box", width: "100%", maxWidth: "100%" },
     children: [
       /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
-        style: { display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 8 },
+        style: { display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6, marginBottom: 8 },
         children: [
           /* @__PURE__ */ jsxRuntimeExports.jsx("div", {
             className: "lbl",
-            style: { fontWeight: 600 },
+            style: { fontWeight: 600, fontSize: 13 },
             children: engine === "all" ? "Quản lý nhiều tài khoản AI" : "Nhiều tài khoản (" + engineLabel(engine) + ")"
           }),
           /* @__PURE__ */ jsxRuntimeExports.jsxs("label", {
-            style: { display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" },
+            style: { display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11, cursor: "pointer", opacity: 0.9 },
             children: [
               /* @__PURE__ */ jsxRuntimeExports.jsx("input", {
                 type: "checkbox",
                 checked: state.autoSwitchOnQuota !== false,
                 onChange: (e) => handleToggleAutoSwitch(e.target.checked)
               }),
-              "Tự động chuyển sang tài khoản cùng loại khi hết quota"
+              "Tự chuyển khi hết quota"
             ]
           })
         ]
       }),
       notice && /* @__PURE__ */ jsxRuntimeExports.jsx("div", {
-        style: { fontSize: 12, padding: "6px 10px", marginBottom: 10, borderRadius: 6, background: "rgba(100,150,255,0.12)" },
+        style: { fontSize: 11, padding: "5px 8px", marginBottom: 8, borderRadius: 6, background: "rgba(100,150,255,0.12)", lineHeight: 1.4, wordBreak: "break-word" },
         children: notice
       }),
       enginesToShow.map((eng) => {
         const act = state.active?.[eng];
+        const liveQ = __normalizeLiveQuota(eng, planUsage, storeEngineLimits);
+        const actDisplayEmail = (act && act.email) || getFallbackEmail(eng) || (act ? (act.meta || "Đã đăng nhập") : "");
+        const actQuotaBadge = act ? __formatQuotaBadge(liveQ || act.quota) : null;
         const list = (state.accounts || []).filter((a) => a.engine === eng);
         return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
           key: eng,
-          style: { marginBottom: 14, padding: "10px 12px", borderRadius: 8, border: "1px solid var(--border, rgba(128,128,128,0.22))" },
+          style: { marginBottom: 10, padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border, rgba(128,128,128,0.22))", boxSizing: "border-box", width: "100%" },
           children: [
             /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
-              style: { display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 8 },
+              style: { display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6, marginBottom: 8 },
               children: [
                 /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
+                  style: { minWidth: 0, flex: "1 1 180px" },
                   children: [
-                    /* @__PURE__ */ jsxRuntimeExports.jsx("strong", { children: engineLabel(eng) }),
-                    /* @__PURE__ */ jsxRuntimeExports.jsx("span", {
-                      style: { marginLeft: 8, fontSize: 12, opacity: 0.8 },
-                      children: act ? ("Đang dùng: " + (act.email || act.meta || "Đã đăng nhập")) : "Chưa đăng nhập"
+                    /* @__PURE__ */ jsxRuntimeExports.jsx("div", {
+                      style: { fontSize: 12, fontWeight: 600 },
+                      children: engineLabel(eng)
+                    }),
+                    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
+                      style: { display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 2, fontSize: 11 },
+                      children: [
+                        /* @__PURE__ */ jsxRuntimeExports.jsx("span", {
+                          style: { opacity: 0.85, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "240px" },
+                          title: actDisplayEmail || "Chưa đăng nhập",
+                          children: act ? actDisplayEmail : "Chưa đăng nhập"
+                        }),
+                        actQuotaBadge && /* @__PURE__ */ jsxRuntimeExports.jsx("span", {
+                          style: { fontSize: 10, padding: "1px 6px", borderRadius: 99, background: actQuotaBadge.bg, color: actQuotaBadge.color, opacity: actQuotaBadge.opacity, whiteSpace: "nowrap" },
+                          children: actQuotaBadge.text
+                        })
+                      ]
                     })
                   ]
                 }),
                 /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
-                  style: { display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" },
+                  style: { display: "flex", gap: 5, flexShrink: 0, alignItems: "center" },
                   children: [
-                    /* @__PURE__ */ jsxRuntimeExports.jsx("input", {
-                      type: "text",
-                      placeholder: "Tên gợi nhớ (tùy chọn)",
-                      value: newLabel,
-                      onChange: (e) => setNewLabel(e.target.value),
-                      style: { fontSize: 12, padding: "3px 8px", borderRadius: 5, border: "1px solid var(--border, rgba(128,128,128,0.3))", background: "transparent", color: "inherit", width: 145 }
-                    }),
                     /* @__PURE__ */ jsxRuntimeExports.jsx("button", {
                       type: "button",
                       className: "btn sm",
+                      style: compactBtnStyle,
                       disabled: busy || !act,
                       onClick: () => handleSaveCurrent(eng),
-                      children: "Lưu tài khoản hiện tại"
+                      children: "Lưu hiện tại"
                     }),
                     /* @__PURE__ */ jsxRuntimeExports.jsx("button", {
                       type: "button",
                       className: "btn sm",
+                      style: compactBtnStyle,
                       disabled: busy,
                       onClick: () => handleAddNew(eng),
-                      children: "+ Thêm tài khoản mới"
+                      children: "+ Thêm mới"
                     })
                   ]
                 })
@@ -6071,70 +6171,92 @@ function MultiAccountSection({ engine = "all" }) {
             }),
             list.length === 0
               ? /* @__PURE__ */ jsxRuntimeExports.jsx("div", {
-                  style: { fontSize: 12, opacity: 0.7 },
-                  children: "Chưa có tài khoản nào được lưu. Bấm 'Lưu tài khoản hiện tại' để lưu phiên đang đăng nhập."
+                  style: { fontSize: 11, opacity: 0.7 },
+                  children: "Chưa có tài khoản nào được lưu. Bấm 'Lưu hiện tại' để lưu phiên đang đăng nhập."
                 })
               : /* @__PURE__ */ jsxRuntimeExports.jsx("div", {
-                  style: { display: "flex", flexDirection: "column", gap: 6 },
-                  children: list.map((acc) => /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
-                    key: acc.id,
-                    style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "6px 8px", borderRadius: 6, background: acc.isActive ? "rgba(80,180,120,0.12)" : "rgba(128,128,128,0.06)" },
-                    children: [
-                      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
-                        style: { minWidth: 0, flex: 1 },
-                        children: [
-                          editingId === acc.id
-                            ? /* @__PURE__ */ jsxRuntimeExports.jsxs("span", {
-                                style: { display: "inline-flex", gap: 4 },
-                                children: [
-                                  /* @__PURE__ */ jsxRuntimeExports.jsx("input", {
-                                    type: "text",
-                                    value: editLabel,
-                                    onChange: (e) => setEditLabel(e.target.value),
-                                    style: { fontSize: 12, padding: "2px 6px", borderRadius: 4, border: "1px solid var(--border, rgba(128,128,128,0.4))", background: "transparent", color: "inherit" }
-                                  }),
-                                  /* @__PURE__ */ jsxRuntimeExports.jsx("button", { type: "button", className: "btn sm", onClick: () => handleRename(acc.id), children: "OK" }),
-                                  /* @__PURE__ */ jsxRuntimeExports.jsx("button", { type: "button", className: "btn sm", onClick: () => setEditingId(null), children: "Hủy" })
-                                ]
+                  style: { display: "flex", flexDirection: "column", gap: 5 },
+                  children: list.map((acc) => {
+                    const effectiveQuota = acc.isActive ? (liveQ || acc.quota) : acc.quota;
+                    const qBadge = __formatQuotaBadge(effectiveQuota);
+                    const primaryName = acc.email || acc.label;
+                    const hasCustomAlias = Boolean(acc.email && acc.label && acc.label !== acc.email && !/^(claude|codex|antigravity)\s*#\d+$/i.test(acc.label));
+                    return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
+                      key: acc.id,
+                      style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, padding: "6px 8px", borderRadius: 6, background: acc.isActive ? "rgba(80,180,120,0.12)" : "rgba(128,128,128,0.06)", boxSizing: "border-box", width: "100%" },
+                      children: [
+                        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
+                          style: { minWidth: 0, flex: 1, overflow: "hidden" },
+                          children: [
+                            editingId === acc.id
+                              ? /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
+                                  style: { display: "flex", gap: 4, alignItems: "center" },
+                                  children: [
+                                    /* @__PURE__ */ jsxRuntimeExports.jsx("input", {
+                                      type: "text",
+                                      value: editLabel,
+                                      onChange: (e) => setEditLabel(e.target.value),
+                                      style: { fontSize: 11, padding: "2px 6px", borderRadius: 4, border: "1px solid var(--border, rgba(128,128,128,0.4))", background: "transparent", color: "inherit", minWidth: 0, flex: 1 }
+                                    }),
+                                    /* @__PURE__ */ jsxRuntimeExports.jsx("button", { type: "button", className: "btn sm", style: compactBtnStyle, onClick: () => handleRename(acc.id), children: "OK" }),
+                                    /* @__PURE__ */ jsxRuntimeExports.jsx("button", { type: "button", className: "btn sm", style: compactBtnStyle, onClick: () => setEditingId(null), children: "Hủy" })
+                                  ]
+                                })
+                              : /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
+                                  style: { display: "flex", alignItems: "center", gap: 5, minWidth: 0 },
+                                  children: [
+                                    /* @__PURE__ */ jsxRuntimeExports.jsx("span", {
+                                      style: { fontSize: 12, fontWeight: acc.isActive ? 600 : 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+                                      title: hasCustomAlias ? `${acc.label} (${acc.email})` : primaryName,
+                                      children: hasCustomAlias ? `${acc.label} (${acc.email})` : primaryName
+                                    }),
+                                    acc.isActive && /* @__PURE__ */ jsxRuntimeExports.jsx("span", {
+                                      style: { fontSize: 10, padding: "0px 5px", borderRadius: 99, background: "rgba(34,197,94,0.18)", color: "#16a34a", fontWeight: 600, flexShrink: 0, whiteSpace: "nowrap" },
+                                      children: "Đang dùng"
+                                    })
+                                  ]
+                                }),
+                            /* @__PURE__ */ jsxRuntimeExports.jsx("div", {
+                              style: { marginTop: 2 },
+                              children: /* @__PURE__ */ jsxRuntimeExports.jsx("span", {
+                                style: { display: "inline-block", fontSize: 10, padding: "1px 6px", borderRadius: 4, background: qBadge.bg, color: qBadge.color, opacity: qBadge.opacity },
+                                children: qBadge.text
                               })
-                            : /* @__PURE__ */ jsxRuntimeExports.jsxs("span", {
-                                style: { fontSize: 13, fontWeight: acc.isActive ? 600 : 500 },
-                                children: [acc.label, acc.isActive ? " (Đang dùng)" : ""]
-                              }),
-                          acc.email && acc.email !== acc.label && /* @__PURE__ */ jsxRuntimeExports.jsx("div", {
-                            style: { fontSize: 11, opacity: 0.72 },
-                            children: acc.email + (acc.meta ? " · " + acc.meta : "")
-                          })
-                        ]
-                      }),
-                      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
-                        style: { display: "flex", gap: 6 },
-                        children: [
-                          !acc.isActive && /* @__PURE__ */ jsxRuntimeExports.jsx("button", {
-                            type: "button",
-                            className: "btn sm",
-                            disabled: busy,
-                            onClick: () => handleSwitch(acc),
-                            children: "Chuyển"
-                          }),
-                          /* @__PURE__ */ jsxRuntimeExports.jsx("button", {
-                            type: "button",
-                            className: "btn sm",
-                            disabled: busy,
-                            onClick: () => { setEditingId(acc.id); setEditLabel(acc.label || ""); },
-                            children: "Đổi tên"
-                          }),
-                          /* @__PURE__ */ jsxRuntimeExports.jsx("button", {
-                            type: "button",
-                            className: "btn sm",
-                            disabled: busy,
-                            onClick: () => handleDelete(acc.id),
-                            children: "Xóa"
-                          })
-                        ]
-                      })
-                    ]
-                  }, acc.id))
+                            })
+                          ]
+                        }),
+                        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
+                          style: { display: "flex", gap: 4, flexShrink: 0 },
+                          children: [
+                            !acc.isActive && /* @__PURE__ */ jsxRuntimeExports.jsx("button", {
+                              type: "button",
+                              className: "btn sm",
+                              style: compactBtnStyle,
+                              disabled: busy,
+                              onClick: () => handleSwitch(acc),
+                              children: "Chuyển"
+                            }),
+                            /* @__PURE__ */ jsxRuntimeExports.jsx("button", {
+                              type: "button",
+                              className: "btn sm",
+                              style: compactBtnStyle,
+                              disabled: busy,
+                              onClick: () => { setEditingId(acc.id); setEditLabel(acc.label || acc.email || ""); },
+                              children: "Đổi tên"
+                            }),
+                            /* @__PURE__ */ jsxRuntimeExports.jsx("button", {
+                              type: "button",
+                              className: "btn sm",
+                              style: compactBtnStyle,
+                              disabled: busy,
+                              onClick: () => handleDelete(acc.id),
+                              children: "Xóa"
+                            })
+                          ]
+                        })
+                      ]
+                    }, acc.id);
+                  })
                 })
           ]
         }, eng);

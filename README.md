@@ -1,5 +1,7 @@
 # Mipec ShanFlow — Workspace Mã Nguồn & Đóng Gói
 
+![Mipec ShanFlow Logo](assets/mipec-shanflow-logo.png)
+
 Thư mục tổng hợp toàn bộ mã nguồn giải nén, bản runtime chạy trực tiếp, các bản sao lưu, script vá/đóng gói và tài liệu của **Mipec ShanFlow** (`v2.1.14`, Electron).
 
 ## Cấu trúc thư mục
@@ -12,6 +14,8 @@ Thư mục tổng hợp toàn bộ mã nguồn giải nén, bản runtime chạy
 | `backups/` | Toàn bộ bản sao lưu gốc và các mốc trước mỗi đợt vá: `ShanFlow.exe.bak`, `app.asar.bak` (gốc trước Việt hóa), `app.asar.pre-multi-account.bak` (trước đa tài khoản), `app.asar.pre-fix.bak`, `app.asar.pre-portable.bak`. |
 | `patches/` | Script vá tự động (`build_multi_account.js`, `build_fixed_asar.js`), bản gốc tham chiếu (`originals/`), các bản snapshot trung gian và công cụ kiểm tra (`tools/`). |
 | `scripts/` | Bộ script đóng gói, triển khai, khởi chạy, đổi shortcut và rollback. |
+| `Mipec ShanFlow.cmd` | Chạy nhanh bản Portable bằng 1 lần nhấp chuột ngay tại thư mục gốc. |
+| `Sync-GitHub.cmd` | Đồng bộ mã nguồn (`app-src/`, `scripts/`, `patches/`, `docs/`) lên GitHub và cập nhật gói Portable ZIP trên GitHub Release. |
 | `docs/` | `manifest.json` (bảng kiểm SHA-256 toàn bộ tệp chính), `chat_export_90655e9f.pdf`, và bản chụp `logs/crash-guard.log`. |
 
 > **Chế độ Portable hoàn toàn (`user-data/`):**  
