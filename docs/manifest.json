@@ -1,0 +1,46 @@
+{
+  "createdAt": "2026-12-11T04:51:29.168Z",
+  "sourceAppDir": "C:\\Users\\MIPEC PC\\AppData\\Local\\Programs\\claude-code-ui",
+  "targetProjectDir": "E:\\AI\\02_He_Thong_AI_Agents\\Mipec ShanFlow",
+  "runtimeFileCount": 362,
+  "extractedSourceFileCount": 122,
+  "liveUserDataDir": "C:\\Users\\MIPEC PC\\AppData\\Roaming\\ShanFlow",
+  "verifiedFiles": [
+    {
+      "label": "runtime/ShanFlow.exe",
+      "size": 225456640,
+      "sha256": "df8618ce4e51fd3b92b015290f5adae7c7b9921f1b53743372d5e4511141ef26",
+      "match": true
+    },
+    {
+      "label": "runtime/resources/app.asar",
+      "size": 206559296,
+      "sha256": "daf64157bc6b4858f739928ceaa0dabb21147af1f6b2e79ec0ac6dd5181d1e7f",
+      "match": true
+    },
+    {
+      "label": "backups/ShanFlow.exe.bak",
+      "size": 225485824,
+      "sha256": "7ba540a3a2e2da56292a19a5a0ade2112330dc5982b559fee040bc1b68a0f1a5",
+      "match": true
+    },
+    {
+      "label": "backups/app.asar.bak",
+      "size": 206454637,
+      "sha256": "f58ec4c618bd60710a421f0d8e7793f7e8b7a08d2e51b9473db5777887e3d651",
+      "match": true
+    },
+    {
+      "label": "backups/app.asar.pre-multi-account.bak",
+      "size": 206521362,
+      "sha256": "9b8ed75e1771060f534cf2b3f0228d5bf88236952275df3b10eca6b148c6eca5",
+      "match": true
+    },
+    {
+      "label": "backups/app.asar.pre-fix.bak",
+      "size": 206555504,
+      "sha256": "ac742b94910474648bf452404b266e045507d30298a1096ccc4de245dcc4bc1d",
+      "match": true
+    }
+  ]
+}

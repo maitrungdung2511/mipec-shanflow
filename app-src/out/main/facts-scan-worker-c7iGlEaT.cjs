@@ -1,0 +1,1 @@
+"use strict";const e=require("node:worker_threads"),s=require("./facts-cache-DKLlg4a2.cjs"),r=e.parentPort;r.on("message",({id:e,file:t,cacheDir:a})=>{s.bv(t,a).then(s=>r.postMessage({id:e,facts:s}),s=>r.postMessage({id:e,error:String(s)}))}),r.postMessage({ready:!0});

@@ -1,0 +1,28 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+
+if not exist "resources\app.asar.fixed" (
+  echo [ERROR] Khong tim thay resources\app.asar.fixed
+  pause
+  exit /b 1
+)
+
+echo Dang dong ShanFlow.exe de cap nhat resources\app.asar...
+taskkill /F /IM ShanFlow.exe >nul 2>&1
+timeout /t 2 /nobreak >nul
+
+if exist "resources\app.asar" (
+  copy /Y "resources\app.asar" "resources\app.asar.pre-fix.bak" >nul
+)
+
+copy /Y "resources\app.asar.fixed" "resources\app.asar"
+if errorlevel 1 (
+  echo [ERROR] Khong the ghi de resources\app.asar. Hay dong han ShanFlow roi chay lai.
+  pause
+  exit /b 1
+)
+
+echo Da ap dung ban sua loi thanh cong! Dang khoi dong lai ShanFlow...
+start "" "%~dp0ShanFlow.exe"
+exit /b 0

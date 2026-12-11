@@ -1,0 +1,24 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+
+if not exist "resources\app.asar.pre-multi-account.bak" (
+  echo [ERROR] Khong tim thay ban sao luu resources\app.asar.pre-multi-account.bak
+  pause
+  exit /b 1
+)
+
+echo Dang dong ShanFlow.exe de khoi phuc ban cu...
+taskkill /F /IM ShanFlow.exe >nul 2>&1
+timeout /t 2 /nobreak >nul
+
+copy /Y "resources\app.asar.pre-multi-account.bak" "resources\app.asar"
+if errorlevel 1 (
+  echo [ERROR] Khong the khoi phuc resources\app.asar. Hay dong han ShanFlow roi chay lai.
+  pause
+  exit /b 1
+)
+
+echo Da khoi phuc ve ban cu thanh cong! Dang khoi dong lai ShanFlow...
+start "" "%~dp0ShanFlow.exe"
+exit /b 0
